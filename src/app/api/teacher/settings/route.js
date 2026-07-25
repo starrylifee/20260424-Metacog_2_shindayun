@@ -4,6 +4,11 @@ import { getTeacherConstraintDefaults } from '@/lib/chatConstraints';
 import { generateUniqueClassCode } from '@/lib/classCode';
 import { FieldValue, adminDb, serializeData } from '@/lib/serverDb';
 import { authenticateFirebaseRequest, RequestError } from '@/lib/serverAuth';
+import {
+  conflictMessage,
+  findStudentConflicts,
+  loadTakenCredentials,
+} from '@/lib/studentAuth';
 
 export async function GET(request) {
   try {
@@ -59,6 +64,22 @@ export async function POST(request) {
               : index + 1,
           }))
       : [];
+
+    // 학생 계정이 다른 학급과 겹치면 로그인 때 남의 반 기록이 열린다.
+    // 저장 자체를 막아서 겹치는 계정이 만들어지지 않게 한다.
+    const taken = await loadTakenCredentials(teacher.uid);
+    const conflicts = findStudentConflicts(normalizedStudents, taken);
+
+    if (conflicts.length > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: conflicts.map(conflictMessage).join(' '),
+          conflicts,
+        },
+        { status: 409 }
+      );
+    }
 
     const ref = adminDb.collection('teachers').doc(teacher.uid);
     const snapshot = await ref.get();

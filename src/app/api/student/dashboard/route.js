@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { adminDb } from '@/lib/serverDb';
+import { DUPLICATE_LOGIN_ERROR, findStudentMatches } from '@/lib/studentAuth';
 
 // 통합 학생 대시보드 조회.
 // 이름+비밀번호 한 번으로 (1) 우리 반(=teacher) 활성 과제 + 내 참여요약,
@@ -17,28 +18,20 @@ export async function GET(request) {
 
   try {
     // 1) 모든 교사 중 해당 학생 찾기 (= 학생이 속한 학급/교사 식별)
-    const teachersSnap = await adminDb.collection('teachers').get();
-    let teacherDoc = null;
-    let studentCode = null;
+    const matches = await findStudentMatches(name, password);
 
-    for (const doc of teachersSnap.docs) {
-      const students = doc.data().students || [];
-      const match = students.find(
-        (s) => s.name === name && String(s.password) === String(password)
-      );
-      if (match) {
-        teacherDoc = doc;
-        studentCode = match.code;
-        break;
-      }
-    }
-
-    if (!teacherDoc) {
+    if (matches.length === 0) {
       return NextResponse.json({ success: false, error: '이름 또는 비밀번호가 맞지 않습니다.' });
     }
 
-    const teacherId = teacherDoc.id;
-    const teacherData = teacherDoc.data();
+    // 계정이 겹치면 어느 학급 학생인지 확정할 수 없다.
+    // 남의 반 기록이 열리는 것을 막기 위해 로그인시키지 않는다.
+    if (matches.length > 1) {
+      return NextResponse.json({ success: false, duplicate: true, error: DUPLICATE_LOGIN_ERROR });
+    }
+
+    const { teacherId, teacherData, student } = matches[0];
+    const studentCode = student.code;
     const className = teacherData.className || '';
     const classCode = teacherData.classCode || '';
 

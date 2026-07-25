@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/serverDb';
+import { DUPLICATE_LOGIN_ERROR, findStudentMatches } from '@/lib/studentAuth';
 
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
@@ -12,25 +13,19 @@ export async function GET(request) {
 
   try {
     // 모든 교사 중 해당 학생 찾기
-    const teachersSnap = await adminDb.collection('teachers').get();
-    let teacherId = null;
-    let studentCode = null;
+    const matches = await findStudentMatches(name, password);
 
-    for (const teacherDoc of teachersSnap.docs) {
-      const students = teacherDoc.data().students || [];
-      const match = students.find(
-        (s) => s.name === name && String(s.password) === String(password)
-      );
-      if (match) {
-        teacherId = teacherDoc.id;
-        studentCode = match.code;
-        break;
-      }
-    }
-
-    if (!teacherId) {
+    if (matches.length === 0) {
       return NextResponse.json({ success: false, error: '이름 또는 비밀번호가 맞지 않습니다.' });
     }
+
+    // 계정이 겹치면 남의 반 기록이 열릴 수 있으므로 조회를 막는다.
+    if (matches.length > 1) {
+      return NextResponse.json({ success: false, duplicate: true, error: DUPLICATE_LOGIN_ERROR });
+    }
+
+    const { teacherId, student } = matches[0];
+    const studentCode = student.code;
 
     // 해당 교사의 전체 과제 조회
     const assignmentsSnap = await adminDb

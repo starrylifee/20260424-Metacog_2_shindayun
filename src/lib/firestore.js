@@ -22,7 +22,10 @@ async function parseResponse(response) {
   const data = await response.json().catch(() => null);
 
   if (!response.ok || data?.success === false) {
-    throw new Error(data?.error || '요청 처리에 실패했습니다.');
+    const error = new Error(data?.error || '요청 처리에 실패했습니다.');
+    // 학생 계정 충돌처럼 상세 정보가 필요한 실패는 응답 본문을 그대로 넘긴다.
+    error.data = data;
+    throw error;
   }
 
   return data;
@@ -33,6 +36,17 @@ export async function saveTeacherSettings(uid, settings) {
     method: 'POST',
     headers: await getAuthHeaders(),
     body: JSON.stringify(settings),
+  });
+
+  return parseResponse(response);
+}
+
+// 저장 전에 학생 계정 충돌을 미리 확인하고, 비어 있는 비밀번호를 발급받는다.
+export async function checkStudentAccounts({ students = [], suggestName = '' } = {}) {
+  const response = await fetch('/api/teacher/students/check', {
+    method: 'POST',
+    headers: await getAuthHeaders(),
+    body: JSON.stringify({ students, suggestName }),
   });
 
   return parseResponse(response);
