@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { Fragment, useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { auth } from '@/lib/firebase';
@@ -8,6 +8,15 @@ import BotAvatar from '@/components/BotAvatar';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getChatLengthExamples, getTeacherConstraintDefaults } from '@/lib/chatConstraints';
 import { checkStudentAccounts, getTeacherSettings, saveTeacherSettings } from '@/lib/firestore';
+
+// 번호는 1~99. 빈 번호 중 가장 작은 것을 쓴다. (max+1 로 하면 99번 학생이 있을 때 100이 된다)
+function nextAvailableCode(students) {
+  const used = new Set(students.map((s) => Number(s.code)));
+  for (let n = 1; n <= 99; n += 1) {
+    if (!used.has(n)) return n;
+  }
+  return 99;
+}
 
 const CONFLICT_TEXT = {
   global: '다른 학급에서 이미 쓰는 이름+비밀번호예요',
@@ -180,11 +189,7 @@ export default function TeacherSettings() {
       }
     }
 
-    const nextCode = newStudent.code
-      ? Number(newStudent.code)
-      : (settings.students.length > 0
-          ? Math.max(...settings.students.map((s) => s.code)) + 1
-          : 1);
+    const nextCode = newStudent.code ? Number(newStudent.code) : nextAvailableCode(settings.students);
 
     setSettings((prev) => ({
       ...prev,
@@ -212,10 +217,7 @@ export default function TeacherSettings() {
   // 충돌 행 고치기: 비밀번호 충돌이면 대안 비밀번호로, 번호 충돌이면 빈 번호로 바꾼다.
   const resolveConflict = async (index, conflict) => {
     if (conflict.scope === 'code') {
-      const nextCode = settings.students.length > 0
-        ? Math.max(...settings.students.map((s) => Number(s.code) || 0)) + 1
-        : 1;
-      updateStudent(index, 'code', nextCode);
+      updateStudent(index, 'code', nextAvailableCode(settings.students));
       return;
     }
 
@@ -423,7 +425,8 @@ export default function TeacherSettings() {
                         boxShadow: '0 0 0 1px rgba(215, 0, 21, 0.35)',
                       };
                       return (
-                        <tr key={index} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                        <Fragment key={index}>
+                        <tr style={conflict ? undefined : { borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
                           <td style={{ padding: '0.4rem 0.5rem' }}>
                             <input
                               type="text"
@@ -432,29 +435,6 @@ export default function TeacherSettings() {
                               value={student.name}
                               onChange={(e) => updateStudent(index, 'name', e.target.value)}
                             />
-                            {conflict && (
-                              <div style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.4rem',
-                                marginTop: '0.3rem',
-                                flexWrap: 'wrap',
-                              }}>
-                                <span style={{ fontSize: '0.76rem', color: '#d70015' }}>
-                                  ⚠️ {CONFLICT_TEXT[conflict.scope]}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  style={{ padding: '0.15rem 0.45rem', fontSize: '0.74rem' }}
-                                  onClick={() => resolveConflict(index, conflict)}
-                                >
-                                  {conflict.scope === 'code'
-                                    ? '다른 번호로'
-                                    : `${conflict.suggestion || '새 비밀번호'}로 바꾸기`}
-                                </button>
-                              </div>
-                            )}
                           </td>
                           <td style={{ padding: '0.4rem 0.5rem' }}>
                             <input
@@ -496,6 +476,34 @@ export default function TeacherSettings() {
                             </button>
                           </td>
                         </tr>
+
+                        {conflict && (
+                          <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                            <td colSpan={4} style={{ padding: '0 0.5rem 0.5rem' }}>
+                              <div style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '0.5rem',
+                                flexWrap: 'wrap',
+                              }}>
+                                <span style={{ fontSize: '0.78rem', color: '#d70015' }}>
+                                  ⚠️ {CONFLICT_TEXT[conflict.scope]}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ padding: '0.15rem 0.5rem', fontSize: '0.76rem' }}
+                                  onClick={() => resolveConflict(index, conflict)}
+                                >
+                                  {conflict.scope === 'code'
+                                    ? '빈 번호로 바꾸기'
+                                    : `${conflict.suggestion || '새 비밀번호'}로 바꾸기`}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                        </Fragment>
                       );
                     })}
                   </tbody>
