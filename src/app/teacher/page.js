@@ -7,7 +7,7 @@ import { signInWithPopup, onAuthStateChanged, signOut } from 'firebase/auth';
 import BotAvatar from '@/components/BotAvatar';
 import { formatStudentMessageByteRange, normalizeAssignmentConstraints } from '@/lib/chatConstraints';
 import { auth, googleProvider } from '@/lib/firebase';
-import { getAssignmentsByTeacher, getTeacherSettings } from '@/lib/firestore';
+import { checkStudentAccounts, getAssignmentsByTeacher, getTeacherSettings } from '@/lib/firestore';
 
 export default function TeacherDashboard() {
   const [user, setUser] = useState(null);
@@ -18,6 +18,8 @@ export default function TeacherDashboard() {
   const [classCode, setClassCode] = useState('');
   const [loadError, setLoadError] = useState('');
   const [codeModal, setCodeModal] = useState(null);
+  // 겹치는 학생 계정 경고 (학생이 로그인 못 하는 상태라 대시보드에서 바로 알린다)
+  const [conflictAlert, setConflictAlert] = useState(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
   useEffect(() => {
@@ -42,6 +44,18 @@ export default function TeacherDashboard() {
           const settings = await getTeacherSettings(nextUser.uid);
           setHasSettings(Boolean(settings?.growndApiKey && settings?.growndClassId));
           setClassCode(settings?.classCode || '');
+
+          // 학생 계정이 다른 학급과 겹치면 그 학생들은 로그인할 수 없다. 바로 알린다.
+          const students = Array.isArray(settings?.students) ? settings.students : [];
+          if (students.length > 0) {
+            try {
+              const check = await checkStudentAccounts({ students });
+              const names = [...new Set((check.conflicts || []).map((c) => c.name))];
+              if (names.length > 0) setConflictAlert(names);
+            } catch (checkError) {
+              console.error('Failed to check student accounts:', checkError);
+            }
+          }
         } catch (error) {
           console.error('Failed to load teacher settings:', error);
           setHasSettings(false);
@@ -299,6 +313,53 @@ export default function TeacherDashboard() {
 
   return (
     <div className="page-container">
+      {conflictAlert && (
+        <div
+          onClick={() => setConflictAlert(null)}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 1001,
+            background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: 'var(--bg-card)',
+              borderRadius: 'var(--radius-xl)',
+              padding: '2rem 2.25rem',
+              boxShadow: 'var(--shadow-md)',
+              maxWidth: '30rem',
+              width: '100%',
+            }}
+          >
+            <p style={{ fontSize: '1.15rem', fontWeight: 700, margin: '0 0 0.75rem', color: '#d70015' }}>
+              ⚠️ 학생 {conflictAlert.length}명이 지금 로그인할 수 없어요
+            </p>
+            <p style={{ fontSize: '0.92rem', lineHeight: 1.65, color: 'var(--text-secondary)', margin: '0 0 0.75rem' }}>
+              이름과 비밀번호가 다른 학급 학생과 똑같아서, 누구인지 가릴 수 없어 로그인을
+              막아둔 상태입니다. 설정에서 비밀번호를 바꾸면 바로 풀립니다.
+              (학습 기록은 그대로 남아 있습니다)
+            </p>
+            <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)', margin: '0 0 1.25rem', wordBreak: 'keep-all' }}>
+              대상: {conflictAlert.slice(0, 12).join(', ')}
+              {conflictAlert.length > 12 ? ` 외 ${conflictAlert.length - 12}명` : ''}
+            </p>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <Link href="/teacher/settings" className="btn btn-primary btn-sm">
+                ⚙️ 설정에서 고치기
+              </Link>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => setConflictAlert(null)}
+              >
+                나중에
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {codeModal && (
         <div
           onClick={() => setCodeModal(null)}

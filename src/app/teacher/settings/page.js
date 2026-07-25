@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { auth } from '@/lib/firebase';
@@ -41,6 +41,10 @@ export default function TeacherSettings() {
   // 학생 계정 충돌 (다른 학급과 겹침 / 우리 반 안에서 겹침 / 번호 겹침)
   const [conflicts, setConflicts] = useState([]);
   const [checking, setChecking] = useState(false);
+
+  // 이미 겹쳐 있는 계정은 화면에 들어오자마자 모달로 알린다. (편집 중에는 다시 뜨지 않게)
+  const [showConflictModal, setShowConflictModal] = useState(false);
+  const warnedRef = useRef(false);
 
   // 행 번호 → 충돌 정보. 짝이 되는 상대 행도 같이 표시한다.
   const conflictByRow = useMemo(() => {
@@ -88,7 +92,13 @@ export default function TeacherSettings() {
       setChecking(true);
       try {
         const result = await checkStudentAccounts({ students: settings.students });
-        setConflicts(result.conflicts || []);
+        const found = result.conflicts || [];
+        setConflicts(found);
+
+        if (found.length > 0 && !warnedRef.current) {
+          warnedRef.current = true;
+          setShowConflictModal(true);
+        }
       } catch {
         // 검사 실패는 저장 단계에서 서버가 다시 막는다.
       } finally {
@@ -231,8 +241,77 @@ export default function TeacherSettings() {
 
   if (!user) return null;
 
+  const conflictNames = [...new Set(conflicts.map((c) => c.name))];
+  const hasCodeConflict = conflicts.some((c) => c.scope === 'code');
+  const fixableCount = conflicts.filter((c) => c.scope !== 'code' && c.suggestion).length;
+
   return (
     <div className="page-container">
+      {showConflictModal && (
+        <div
+          onClick={() => setShowConflictModal(false)}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 1000,
+            background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: 'var(--bg-card)',
+              borderRadius: 'var(--radius-xl)',
+              padding: '2rem 2.25rem',
+              boxShadow: 'var(--shadow-md)',
+              maxWidth: '30rem',
+              width: '100%',
+            }}
+          >
+            <p style={{ fontSize: '1.15rem', fontWeight: 700, margin: '0 0 0.75rem', color: '#d70015' }}>
+              ⚠️ 학생 계정이 겹쳐 있어요
+            </p>
+            <p style={{ fontSize: '0.92rem', lineHeight: 1.65, color: 'var(--text-secondary)', margin: '0 0 0.75rem' }}>
+              학생 {conflictNames.length}명의 이름+비밀번호가 다른 학급 학생과 같습니다.
+              이대로면 <strong>이 학생들은 로그인할 수 없고</strong>, 예전에는 남의 반 기록이
+              열리기도 했습니다.
+            </p>
+            <p style={{
+              fontSize: '0.88rem', color: 'var(--text-muted)', margin: '0 0 1.25rem',
+              wordBreak: 'keep-all',
+            }}>
+              대상: {conflictNames.slice(0, 12).join(', ')}
+              {conflictNames.length > 12 ? ` 외 ${conflictNames.length - 12}명` : ''}
+            </p>
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={fixableCount === 0}
+                onClick={() => {
+                  resolveAllPasswords();
+                  setShowConflictModal(false);
+                }}
+              >
+                🔑 비밀번호 {fixableCount}건 한 번에 바꾸기
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowConflictModal(false)}
+              >
+                직접 고칠게요
+              </button>
+            </div>
+
+            <p className="form-hint" style={{ margin: '0.9rem 0 0' }}>
+              바꾼 뒤 반드시 <strong>저장</strong>하고, 새 비밀번호를 학생들에게 알려주세요.
+              {hasCodeConflict && ' 번호가 겹친 학생은 자동으로 못 고쳐서 직접 수정해야 합니다.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       <nav className="navbar">
         <Link href="/teacher" className="navbar-brand">
           <BotAvatar size={22} /> 오늘배움봇
