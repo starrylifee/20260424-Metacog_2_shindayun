@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import BotAvatar from '@/components/BotAvatar';
@@ -9,6 +9,15 @@ const STUDENT_SESSION_KEY = 'metacog_student';
 
 export default function HomePage() {
   const router = useRouter();
+  const [showTermsNotice, setShowTermsNotice] = useState(false);
+  useEffect(() => {
+    const remaining = Date.parse('2026-12-11T00:00:00+09:00') - Date.now();
+    if (remaining <= 0) return;
+    setShowTermsNotice(true);
+    const timeout = window.setTimeout(() => setShowTermsNotice(false), remaining);
+    return () => window.clearTimeout(timeout);
+  }, []);
+
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -17,7 +26,7 @@ export default function HomePage() {
   const handleStudentLogin = async (e) => {
     e.preventDefault();
     if (!name.trim() || !password.trim()) {
-      setError('이름과 비밀번호를 입력해주세요.');
+      setError('닉네임과 비밀번호를 입력해주세요.');
       return;
     }
 
@@ -31,7 +40,7 @@ export default function HomePage() {
       const data = await res.json();
 
       if (!data.success) {
-        setError(data.error || '이름 또는 비밀번호가 맞지 않습니다.');
+        setError(data.error || '닉네임 또는 비밀번호가 맞지 않습니다.');
         setLoading(false);
         return;
       }
@@ -67,12 +76,12 @@ export default function HomePage() {
           <div className="card-glass">
             <form onSubmit={handleStudentLogin}>
               <div className="form-group">
-                <label className="form-label">🙋 이름</label>
+                <label className="form-label">🙋 닉네임</label>
                 <input
                   id="student-name"
                   type="text"
                   className="form-input form-input-large"
-                  placeholder="홍길동"
+                  placeholder="선생님이 등록한 닉네임"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   autoComplete="off"
@@ -119,6 +128,14 @@ export default function HomePage() {
           <Link href="/teacher" className="btn btn-secondary btn-large" style={{ width: '100%', textAlign: 'center', display: 'block' }}>
             👩‍🏫 교사 로그인 (Google)
           </Link>
+          {showTermsNotice && (
+            <p className="form-hint" style={{ textAlign: 'center', marginTop: '1rem' }}>
+              <Link href="/terms#revision-notice" style={{ textDecoration: 'underline' }}>
+                이용약관 개정 안내 · 2026년 12월 11일 시행
+              </Link>
+              <br />학생은 선생님이 등록한 닉네임과 비밀번호로 참여합니다.
+            </p>
+          )}
         </div>
       </div>
     </div>
