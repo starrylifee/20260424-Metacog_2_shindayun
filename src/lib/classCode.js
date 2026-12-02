@@ -1,30 +1,11 @@
-import { adminDb } from './serverDb';
+import { randomInt } from 'node:crypto';
 
 const CLASS_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-function generateClassCode() {
-  let code = '';
-
-  for (let index = 0; index < 6; index += 1) {
-    code += CLASS_CODE_CHARS.charAt(Math.floor(Math.random() * CLASS_CODE_CHARS.length));
+export function generateUniqueClassCode(used) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const code = Array.from({ length: 6 }, () => CLASS_CODE_CHARS[randomInt(CLASS_CODE_CHARS.length)]).join('');
+    if (!used.has(code)) return code;
   }
-
-  return code;
-}
-
-export async function generateUniqueClassCode() {
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    const classCode = generateClassCode();
-    const existing = await adminDb
-      .collection('teachers')
-      .where('classCode', '==', classCode)
-      .limit(1)
-      .get();
-
-    if (existing.empty) {
-      return classCode;
-    }
-  }
-
   throw new Error('학급 코드를 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.');
 }

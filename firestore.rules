@@ -3,9 +3,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // 교사 프로필/설정은 본인만 직접 접근 가능
+    // 교사 설정과 학생 인증정보는 인증된 서버 API에서만 읽고 변경합니다.
     match /teachers/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+      allow read, write: if false;
     }
 
     // 과제/대화/점수는 모두 서버 API(firebase-admin) 경유

@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import BotAvatar from '@/components/BotAvatar';
 
-const STUDENT_SESSION_KEY = 'metacog_student';
+import { loginStudent } from '@/lib/studentClientSession';
 
 export default function HomePage() {
   const router = useRouter();
@@ -34,25 +34,11 @@ export default function HomePage() {
     setError('');
 
     try {
-      const res = await fetch(
-        `/api/student/dashboard?name=${encodeURIComponent(name.trim())}&password=${encodeURIComponent(password.trim())}`
-      );
-      const data = await res.json();
-
-      if (!data.success) {
-        setError(data.error || '닉네임 또는 비밀번호가 맞지 않습니다.');
-        setLoading(false);
-        return;
-      }
-
-      // 대시보드가 세션에서 복원하도록 저장하고 이동
-      sessionStorage.setItem(
-        STUDENT_SESSION_KEY,
-        JSON.stringify({ name: name.trim(), password: password.trim() })
-      );
+      await loginStudent(name, password);
+      setPassword('');
       router.push('/dashboard');
-    } catch {
-      setError('서버 연결에 실패했어요. 다시 시도해주세요.');
+    } catch (error) {
+      setError(error.message || '서버 연결에 실패했어요. 다시 시도해주세요.');
       setLoading(false);
     }
   };

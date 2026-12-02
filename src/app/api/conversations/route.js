@@ -1,19 +1,15 @@
 import { NextResponse } from 'next/server';
 
-import {
-  CHAT_SESSION_COOKIE,
-  createChatSessionToken,
-  hashChatSessionToken,
-} from '@/lib/chatSession';
+import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
+import { findStudentConversation, conversationDocumentId } from '@/lib/studentConversations';
 import { getStudentMessageCount } from '@/lib/conversationState';
 import { authenticateFirebaseRequest, RequestError } from '@/lib/serverAuth';
 import { FieldValue, adminDb } from '@/lib/serverDb';
 
-function serializeConversation(doc) {
-  const data = doc.data();
+function serializeConversation(id, data) {
 
   return {
-    id: doc.id,
+    id,
     studentCode: data.studentCode,
     studentName: data.studentName ?? `학생 ${data.studentCode}`,
     messages: Array.isArray(data.messages) ? data.messages : [],
@@ -28,169 +24,48 @@ function serializeConversation(doc) {
   };
 }
 
-function applyConversationCookie(response, sessionToken) {
-  response.cookies.set(CHAT_SESSION_COOKIE, sessionToken, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-  });
-
-  return response;
-}
-
 export async function POST(request) {
   try {
-    const { assignmentId, studentName, studentPassword } = await request.json();
-
-    if (!assignmentId) {
-      return NextResponse.json(
-        { success: false, error: '과제 정보가 없습니다.' },
-        { status: 400 }
-      );
+    const session = await readStudentSession(request);
+    if (!session) return loginRequired();
+    const { assignmentId } = await request.json();
+    if (typeof assignmentId !== 'string' || !assignmentId) {
+      return studentJson({ success: false, error: '과제 정보가 없습니다.' }, 400);
     }
-
-    const assignmentSnap = await adminDb.collection('assignments').doc(assignmentId).get();
-    if (!assignmentSnap.exists || !assignmentSnap.data()?.isActive) {
-      return NextResponse.json(
-        { success: false, error: '참여할 수 없는 과제입니다.' },
-        { status: 404 }
-      );
-    }
-
-    const sessionToken = request.cookies.get(CHAT_SESSION_COOKIE)?.value || null;
-    const sessionTokenHash = sessionToken ? hashChatSessionToken(sessionToken) : null;
-
-    // Try to resume by session cookie first (no credentials needed)
-    if (sessionTokenHash) {
-      const resumeSnap = await adminDb
-        .collection('conversations')
-        .where('assignmentId', '==', assignmentId)
-        .where('sessionTokenHash', '==', sessionTokenHash)
-        .limit(1)
-        .get();
-
-      if (!resumeSnap.empty) {
-        const doc = resumeSnap.docs[0];
-        const existing = doc.data();
-
-        if (existing.status === 'in_progress') {
-          return NextResponse.json({
-            success: true,
-            resumed: true,
-            conversationId: doc.id,
-            conversation: serializeConversation(doc),
-          });
+    const assignmentRef = adminDb.collection('assignments').doc(assignmentId);
+    const result = await adminDb.runTransaction(async (transaction) => {
+      const assignment = await transaction.get(assignmentRef);
+      if (!assignment.exists || !assignment.data().isActive) {
+        return studentJson({ success: false, error: '참여할 수 없는 과제입니다.' }, 404);
+      }
+      if (assignment.data().teacherId !== session.teacherId) {
+        return studentJson({ success: false, error: '우리 반 과제에만 참여할 수 있습니다.' }, 403);
+      }
+      const existing = await findStudentConversation(session, assignmentId, transaction);
+      if (existing) {
+        if (existing.data().status !== 'in_progress') {
+          return studentJson({ success: false, alreadyExists: true, error: '이미 완료된 제출입니다. 선생님께 문의해 주세요.' });
         }
-
-        return NextResponse.json({
-          success: false,
-          error: '이미 완료된 제출입니다. 선생님께 문의해 주세요.',
-          alreadyExists: true,
-        });
+        if (!existing.data().studentAccountId) transaction.update(existing.ref, { studentAccountId: session.accountId });
+        return studentJson({ success: true, resumed: true, conversationId: existing.id, conversation: serializeConversation(existing.id, existing.data()) });
       }
-    }
-
-    // New entry: validate name + password against teacher's student list
-    if (!studentName || !studentPassword) {
-      return NextResponse.json(
-        { success: false, error: '이름과 비밀번호를 입력해주세요.' },
-        { status: 400 }
-      );
-    }
-
-    const assignment = assignmentSnap.data();
-    const teacherSnap = await adminDb.collection('teachers').doc(assignment.teacherId).get();
-    const teacherData = teacherSnap.exists ? teacherSnap.data() : null;
-    const studentList = Array.isArray(teacherData?.students) ? teacherData.students : [];
-
-    const matchedStudent = studentList.find(
-      (s) => s.name === studentName.trim() && s.password === studentPassword
-    );
-
-    if (!matchedStudent) {
-      return NextResponse.json(
-        { success: false, error: '이름 또는 비밀번호가 올바르지 않습니다.' },
-        { status: 401 }
-      );
-    }
-
-    const studentCode = matchedStudent.code;
-
-    // Check for existing conversation by studentCode
-    const existingSnap = await adminDb
-      .collection('conversations')
-      .where('assignmentId', '==', assignmentId)
-      .where('studentCode', '==', studentCode)
-      .limit(1)
-      .get();
-
-    if (!existingSnap.empty) {
-      const existingDoc = existingSnap.docs[0];
-      const existing = existingDoc.data();
-
-      if (existing.status === 'in_progress') {
-        const resumedSessionToken = createChatSessionToken();
-        await existingDoc.ref.update({
-          sessionTokenHash: hashChatSessionToken(resumedSessionToken),
-        });
-
-        return applyConversationCookie(
-          NextResponse.json({
-            success: true,
-            resumed: true,
-            conversationId: existingDoc.id,
-            conversation: serializeConversation(existingDoc),
-          }),
-          resumedSessionToken
-        );
-      }
-
-      return NextResponse.json({
-        success: false,
-        error: '이미 완료된 제출입니다. 선생님께 문의해 주세요.',
-        alreadyExists: true,
-      });
-    }
-
-    const newSessionToken = createChatSessionToken();
-    const docRef = await adminDb.collection('conversations').add({
-      assignmentId,
-      studentCode,
-      studentName: studentName.trim(),
-      messages: [],
-      studentMessageCount: 0,
-      score: null,
-      feedback: null,
-      higherScoreTip: null,
-      nextStepTip: null,
-      status: 'in_progress',
-      approved: false,
-      approvalStatus: null,
-      sessionTokenHash: hashChatSessionToken(newSessionToken),
-      startedAt: FieldValue.serverTimestamp(),
-      completedAt: null,
+      const ref = adminDb.collection('conversations').doc(conversationDocumentId(assignmentId, session.accountId));
+      const data = {
+        assignmentId, studentAccountId: session.accountId, studentCode: session.student.code,
+        studentName: session.student.name, messages: [], studentMessageCount: 0,
+        score: null, feedback: '', higherScoreTip: '', nextStepTip: '', status: 'in_progress',
+        approved: false, approvalStatus: null, startedAt: FieldValue.serverTimestamp(), completedAt: null,
+      };
+      transaction.create(ref, data);
+      return studentJson({ success: true, resumed: false, conversationId: ref.id, conversation: serializeConversation(ref.id, data) });
     });
-
-    return applyConversationCookie(
-      NextResponse.json({
-        success: true,
-        resumed: false,
-        conversationId: docRef.id,
-        conversation: { studentName: studentName.trim(), studentCode },
-      }),
-      newSessionToken
-    );
+    return result;
   } catch (error) {
-    console.error('Create Conversation Error:', error?.message || error);
-    return NextResponse.json(
-      { success: false, error: `서버 오류: ${error?.message || '알 수 없는 오류'}` },
-      { status: 500 }
-    );
+    console.error('Conversation entry error:', error?.code || 'internal');
+    return studentJson({ success: false, error: '대화를 열 수 없습니다.' }, 500);
   }
 }
 
-// Teacher resets a student's conversation so they can redo it
 export async function DELETE(request) {
   try {
     const teacher = await authenticateFirebaseRequest(request);

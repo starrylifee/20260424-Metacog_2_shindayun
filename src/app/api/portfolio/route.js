@@ -1,31 +1,14 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/serverDb';
-import { DUPLICATE_LOGIN_ERROR, findStudentMatches } from '@/lib/studentAuth';
+import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
+import { studentHistory } from '@/lib/studentConversations';
 
 export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const name = searchParams.get('name')?.trim();
-  const password = searchParams.get('password')?.trim();
-
-  if (!name || !password) {
-    return NextResponse.json({ success: false, error: '이름과 비밀번호를 입력해주세요.' });
-  }
-
   try {
-    // 모든 교사 중 해당 학생 찾기
-    const matches = await findStudentMatches(name, password);
-
-    if (matches.length === 0) {
-      return NextResponse.json({ success: false, error: '이름 또는 비밀번호가 맞지 않습니다.' });
-    }
-
-    // 계정이 겹치면 남의 반 기록이 열릴 수 있으므로 조회를 막는다.
-    if (matches.length > 1) {
-      return NextResponse.json({ success: false, duplicate: true, error: DUPLICATE_LOGIN_ERROR });
-    }
-
-    const { teacherId, student } = matches[0];
-    const studentCode = student.code;
+    const session = await readStudentSession(request);
+    if (!session) return loginRequired();
+    const { teacherId, student } = session;
+    const name = student.name;
 
     // 해당 교사의 전체 과제 조회
     const assignmentsSnap = await adminDb
@@ -40,50 +23,40 @@ export async function GET(request) {
     }
 
     if (assignmentIds.length === 0) {
-      return NextResponse.json({ success: true, conversations: [], studentName: name });
+      return studentJson({ success: true, conversations: [], studentName: name });
     }
 
     // Firestore 'in' 연산자는 최대 30개 지원 → 배치 처리
     const conversations = [];
-    const codeValue = studentCode;
 
-    for (let i = 0; i < assignmentIds.length; i += 30) {
-      const batch = assignmentIds.slice(i, i + 30);
-      const convSnap = await adminDb
-        .collection('conversations')
-        .where('assignmentId', 'in', batch)
-        .where('studentCode', '==', codeValue)
-        .get();
-
-      for (const doc of convSnap.docs) {
-        const data = doc.data();
-        const assignment = assignmentMap[data.assignmentId] || null;
-        conversations.push({
-          id: doc.id,
-          status: data.status,
-          score: data.score ?? null,
-          originalScore: data.originalScore ?? null,
-          approved: Boolean(data.approved),
-          feedback: data.feedback || '',
-          higherScoreTip: data.higherScoreTip || '',
-          messages: data.messages || [],
-          completedAt: data.completedAt || null,
-          startedAt: data.startedAt || null,
-          assignment: assignment
-            ? {
-                id: assignment.id,
-                title: assignment.title,
-                subject: assignment.subject || '수학',
-                grade: assignment.grade || '',
-                standards: assignment.standards || [],
-                scoreOptions: assignment.scoreOptions || [],
-              }
-            : null,
-        });
-      }
+    for (const doc of await studentHistory(session, assignmentIds)) {
+      const data = doc.data();
+      const assignment = assignmentMap[data.assignmentId] || null;
+      conversations.push({
+        id: doc.id,
+        status: data.status,
+        score: data.score ?? null,
+        originalScore: data.originalScore ?? null,
+        approved: Boolean(data.approved),
+        feedback: data.feedback || '',
+        higherScoreTip: data.higherScoreTip || '',
+        messages: data.messages || [],
+        completedAt: data.completedAt || null,
+        startedAt: data.startedAt || null,
+        assignment: assignment
+          ? {
+              id: assignment.id,
+              title: assignment.title,
+              subject: assignment.subject || '수학',
+              grade: assignment.grade || '',
+              standards: assignment.standards || [],
+              scoreOptions: assignment.scoreOptions || [],
+            }
+          : null,
+      });
     }
 
-    return NextResponse.json({ success: true, conversations, studentName: name });
+    return studentJson({ success: true, conversations, studentName: name });
   } catch (error) {
     console.error('Portfolio API error:', error);
     return NextResponse.json({ success: false, error: '서버 오류' }, { status: 500 });

@@ -1,4 +1,5 @@
 import './globals.css';
+import StudentSessionLifecycle from '@/components/StudentSessionLifecycle';
 import SiteFooter from '@/components/SiteFooter';
 
 const TITLE = '오늘배움봇 | 배운 걸 설명하며 성장하기';
@@ -34,6 +35,7 @@ export default function RootLayout({ children }) {
   return (
     <html lang="ko">
       <body>
+        <StudentSessionLifecycle />
         {children}
         <SiteFooter />
       </body>

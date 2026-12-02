@@ -1,36 +1,19 @@
 import { NextResponse } from 'next/server';
 
 import { adminDb } from '@/lib/serverDb';
-import { DUPLICATE_LOGIN_ERROR, findStudentMatches } from '@/lib/studentAuth';
+import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
+import { studentHistory } from '@/lib/studentConversations';
 
 // 통합 학생 대시보드 조회.
-// 이름+비밀번호 한 번으로 (1) 우리 반(=teacher) 활성 과제 + 내 참여요약,
+// 현재 학생 세션으로 (1) 우리 반(=teacher) 활성 과제 + 내 참여요약,
 // (2) 내 전체 학습기록(conversations) 을 한 호출로 반환한다.
 // (기존 /api/portfolio 의 학생 탐색 + /api/class/[code] 의 활성과제 집계 로직을 통합)
 export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const name = searchParams.get('name')?.trim();
-  const password = searchParams.get('password')?.trim();
-
-  if (!name || !password) {
-    return NextResponse.json({ success: false, error: '이름과 비밀번호를 입력해주세요.' });
-  }
-
   try {
-    // 1) 모든 교사 중 해당 학생 찾기 (= 학생이 속한 학급/교사 식별)
-    const matches = await findStudentMatches(name, password);
-
-    if (matches.length === 0) {
-      return NextResponse.json({ success: false, error: '이름 또는 비밀번호가 맞지 않습니다.' });
-    }
-
-    // 계정이 겹치면 어느 학급 학생인지 확정할 수 없다.
-    // 남의 반 기록이 열리는 것을 막기 위해 로그인시키지 않는다.
-    if (matches.length > 1) {
-      return NextResponse.json({ success: false, duplicate: true, error: DUPLICATE_LOGIN_ERROR });
-    }
-
-    const { teacherId, teacherData, student } = matches[0];
+    const session = await readStudentSession(request);
+    if (!session) return loginRequired();
+    const { teacherId, teacherData, student } = session;
+    const name = student.name;
     const studentCode = student.code;
     const className = teacherData.className || '';
     const classCode = teacherData.classCode || '';
@@ -48,7 +31,7 @@ export async function GET(request) {
     const assignmentIds = Object.keys(assignmentMap);
 
     if (assignmentIds.length === 0) {
-      return NextResponse.json({
+      return studentJson({
         success: true,
         studentName: name,
         studentCode,
@@ -63,48 +46,39 @@ export async function GET(request) {
     const myConvByAssignment = {};
     const conversations = [];
 
-    for (let i = 0; i < assignmentIds.length; i += 30) {
-      const batch = assignmentIds.slice(i, i + 30);
-      const convSnap = await adminDb
-        .collection('conversations')
-        .where('assignmentId', 'in', batch)
-        .where('studentCode', '==', studentCode)
-        .get();
-
-      for (const doc of convSnap.docs) {
-        const data = doc.data();
-        const assignment = assignmentMap[data.assignmentId] || null;
-        myConvByAssignment[data.assignmentId] = data;
-        const attempts = Array.isArray(data.attempts) ? data.attempts : [];
-        conversations.push({
-          id: doc.id,
-          status: data.status,
-          score: data.score ?? null,
-          originalScore: data.originalScore ?? null,
-          approved: Boolean(data.approved),
-          feedback: data.feedback || '',
-          higherScoreTip: data.higherScoreTip || '',
-          messages: data.messages || [],
-          completedAt: data.completedAt || null,
-          startedAt: data.startedAt || null,
-          // 재도전 이력: 회차별 점수 추이 + 재도전 횟수
-          attempts,
-          scoreHistory: attempts.map((a) => a.score),
-          retryCount: Number.isFinite(data.retryCount)
-            ? data.retryCount
-            : Math.max(0, attempts.length - 1),
-          assignment: assignment
-            ? {
-                id: assignment.id,
-                title: assignment.title,
-                subject: assignment.subject || '수학',
-                grade: assignment.grade || '',
-                standards: assignment.standards || [],
-                scoreOptions: assignment.scoreOptions || [],
-              }
-            : null,
-        });
-      }
+    for (const doc of await studentHistory(session, assignmentIds)) {
+      const data = doc.data();
+      const assignment = assignmentMap[data.assignmentId] || null;
+      myConvByAssignment[data.assignmentId] = data;
+      const attempts = Array.isArray(data.attempts) ? data.attempts : [];
+      conversations.push({
+        id: doc.id,
+        status: data.status,
+        score: data.score ?? null,
+        originalScore: data.originalScore ?? null,
+        approved: Boolean(data.approved),
+        feedback: data.feedback || '',
+        higherScoreTip: data.higherScoreTip || '',
+        messages: data.messages || [],
+        completedAt: data.completedAt || null,
+        startedAt: data.startedAt || null,
+        // 재도전 이력: 회차별 점수 추이 + 재도전 횟수
+        attempts,
+        scoreHistory: attempts.map((a) => a.score),
+        retryCount: Number.isFinite(data.retryCount)
+          ? data.retryCount
+          : Math.max(0, attempts.length - 1),
+        assignment: assignment
+          ? {
+              id: assignment.id,
+              title: assignment.title,
+              subject: assignment.subject || '수학',
+              grade: assignment.grade || '',
+              standards: assignment.standards || [],
+              scoreOptions: assignment.scoreOptions || [],
+            }
+          : null,
+      });
     }
 
     // 4) 활성 과제 = '우리 반 과제'. 생성순 정렬 + 참여수 집계 + 내 참여요약.
@@ -147,7 +121,7 @@ export async function GET(request) {
       };
     });
 
-    return NextResponse.json({
+    return studentJson({
       success: true,
       studentName: name,
       studentCode,

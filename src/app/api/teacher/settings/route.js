@@ -4,123 +4,63 @@ import { getTeacherConstraintDefaults } from '@/lib/chatConstraints';
 import { generateUniqueClassCode } from '@/lib/classCode';
 import { FieldValue, adminDb, serializeData } from '@/lib/serverDb';
 import { authenticateFirebaseRequest, RequestError } from '@/lib/serverAuth';
-import {
-  conflictMessage,
-  findStudentConflicts,
-  loadTakenCredentials,
-} from '@/lib/studentAuth';
+import { commitRoster, splitRosters } from '@/lib/rosterStore.mjs';
+import { publicStudent, RosterError, saveRoster } from '@/lib/studentPasswords.mjs';
 
 export async function GET(request) {
   try {
     const teacher = await authenticateFirebaseRequest(request);
     const snapshot = await adminDb.collection('teachers').doc(teacher.uid).get();
-
-    return NextResponse.json({
-      success: true,
-      settings: snapshot.exists ? serializeData(snapshot.data()) : null,
-    });
+    let settings = null;
+    if (snapshot.exists) {
+      const { students = [], ...rest } = snapshot.data();
+      settings = { ...serializeData(rest), students: students.map((s) => publicStudent(teacher.uid, s)) };
+    }
+    return NextResponse.json({ success: true, settings }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof RequestError) {
       return NextResponse.json({ success: false, error: error.message }, { status: error.status });
     }
-
-    console.error('Teacher settings GET error:', error);
-    return NextResponse.json({ success: false, error: '서버 오류' }, { status: 500 });
+    return NextResponse.json({ success: false, error: '설정을 읽지 못했습니다.' }, { status: 500 });
   }
 }
 
 export async function POST(request) {
   try {
     const teacher = await authenticateFirebaseRequest(request);
-    const {
-      growndClassId = '',
-      growndApiKey = '',
-      className = '',
-      email = '',
-      displayName = '',
-      defaultMathMinTurns = null,
-      defaultMathMaxTurns = null,
-      defaultMinStudentMessageBytes = null,
-      defaultMaxStudentMessageBytes = null,
-      students = [],
-    } = await request.json();
-
-    const mathDefaults = getTeacherConstraintDefaults({
-      defaultMathMinTurns,
-      defaultMathMaxTurns,
-      defaultMinStudentMessageBytes,
-      defaultMaxStudentMessageBytes,
-    });
-
-    // Validate and normalize student list
-    const normalizedStudents = Array.isArray(students)
-      ? students
-          .filter((s) => s && typeof s.name === 'string' && s.name.trim())
-          .map((s, index) => ({
-            name: s.name.trim(),
-            password: typeof s.password === 'string' ? s.password : '',
-            code: Number.isInteger(Number(s.code)) && Number(s.code) > 0
-              ? Number(s.code)
-              : index + 1,
-          }))
-      : [];
-
-    // 학생 계정이 다른 학급과 겹치면 로그인 때 남의 반 기록이 열린다.
-    // 저장 자체를 막아서 겹치는 계정이 만들어지지 않게 한다.
-    const taken = await loadTakenCredentials(teacher.uid);
-    const conflicts = findStudentConflicts(normalizedStudents, taken);
-
-    if (conflicts.length > 0) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: conflicts.map(conflictMessage).join(' '),
-          conflicts,
-        },
-        { status: 409 }
-      );
-    }
-
-    const ref = adminDb.collection('teachers').doc(teacher.uid);
-    const snapshot = await ref.get();
-
-    // 학급 코드는 한 번 생성되면 고정 (없을 때만 새로 발급)
-    let classCode = snapshot.exists ? snapshot.data()?.classCode : null;
-    if (!classCode) {
-      classCode = await generateUniqueClassCode();
-    }
-
-    const payload = {
-      growndClassId: growndClassId.trim(),
-      growndApiKey: growndApiKey.trim(),
-      className: className.trim(),
-      classCode,
-      email: email || teacher.email || '',
-      displayName: displayName || teacher.name || '',
-      defaultMathMinTurns: mathDefaults.minTurns,
-      defaultMathMaxTurns: mathDefaults.maxTurns,
-      defaultMinStudentMessageBytes: mathDefaults.minStudentMessageBytes,
-      defaultMaxStudentMessageBytes: mathDefaults.maxStudentMessageBytes,
-      students: normalizedStudents,
-      updatedAt: FieldValue.serverTimestamp(),
+    const input = await request.json();
+    const limits = getTeacherConstraintDefaults(input);
+    const settings = {
+      growndClassId: (input.growndClassId || '').trim(),
+      growndApiKey: (input.growndApiKey || '').trim(),
+      className: (input.className || '').trim(),
+      email: input.email || teacher.email || '',
+      displayName: input.displayName || teacher.name || '',
+      defaultMathMinTurns: limits.minTurns,
+      defaultMathMaxTurns: limits.maxTurns,
+      defaultMinStudentMessageBytes: limits.minStudentMessageBytes,
+      defaultMaxStudentMessageBytes: limits.maxStudentMessageBytes,
     };
-
-    if (snapshot.exists) {
-      await ref.update(payload);
-    } else {
-      await ref.set({
-        ...payload,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-    }
-
-    return NextResponse.json({ success: true, classCode });
+    const result = await commitRoster(adminDb, teacher.uid, async (snapshot) => {
+      const { mine, others } = splitRosters(snapshot, teacher.uid);
+      const currentRevision = mine.rosterRevision || 0;
+      if (input.rosterRevision !== currentRevision) {
+        throw new RosterError('다른 창에서 명단이 바뀌었어요. 새로고침한 뒤 다시 저장해 주세요.');
+      }
+      const students = await saveRoster(teacher.uid, mine.students || [], input.students, others);
+      const classCode = mine.classCode || generateUniqueClassCode(new Set(snapshot.docs.map((d) => d.data().classCode)));
+      const rosterRevision = currentRevision + 1;
+      const created = snapshot.docs.some((d) => d.id === teacher.uid) ? {} : { createdAt: FieldValue.serverTimestamp() };
+      return {
+        data: { ...settings, ...created, students, rosterRevision, classCode, updatedAt: FieldValue.serverTimestamp() },
+        result: { classCode, rosterRevision, students: students.map((s) => publicStudent(teacher.uid, s)) },
+      };
+    });
+    return NextResponse.json({ success: true, ...result }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
-    if (error instanceof RequestError) {
-      return NextResponse.json({ success: false, error: error.message }, { status: error.status });
+    if (error instanceof RosterError || error instanceof RequestError) {
+      return NextResponse.json({ success: false, error: error.message, conflicts: error.conflicts }, { status: error.status || 409 });
     }
-
-    console.error('Teacher settings POST error:', error);
-    return NextResponse.json({ success: false, error: '서버 오류' }, { status: 500 });
+    return NextResponse.json({ success: false, error: '설정을 저장하지 못했습니다.' }, { status: 500 });
   }
 }

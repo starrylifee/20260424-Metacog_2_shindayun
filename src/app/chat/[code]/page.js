@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import BotAvatar from '@/components/BotAvatar';
+import { prepareStudentSession } from '@/lib/studentClientSession';
 
 import { bytesToApproxChars, formatStudentMessageByteRange, getUtf8ByteLength } from '@/lib/chatConstraints';
 import { getStudentMessageCount } from '@/lib/conversationState';
@@ -39,6 +40,7 @@ export default function ChatPage() {
   const [nextStepTip, setNextStepTip] = useState('');
   const [blocked, setBlocked] = useState(false);
   const [blockedMessage, setBlockedMessage] = useState('');
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [turnInfo, setTurnInfo] = useState({ current: 0, max: 0, remaining: 0 });
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
@@ -74,9 +76,11 @@ export default function ChatPage() {
   }, [blocked, conversationId, finished, loading, sending]);
 
   useEffect(() => {
+    let cancelled = false;
     async function init() {
       setLoading(true);
       setBlocked(false);
+      setNeedsLogin(false);
       setBlockedMessage('');
       setFinished(false);
       setScore(null);
@@ -89,6 +93,7 @@ export default function ChatPage() {
         const response = await fetch(`/api/assignments/lookup?code=${code}`);
         const data = await response.json();
 
+        if (cancelled) return;
         if (!data.success) {
           setLoading(false);
           return;
@@ -96,31 +101,15 @@ export default function ChatPage() {
 
         setAssignment(data.assignment);
 
-        // Read credentials from sessionStorage (set on dashboard before handoff)
-        let studentNameVal = '';
-        let studentPasswordVal = '';
-        try {
-          const raw = sessionStorage.getItem('metacog_auth');
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            studentNameVal = parsed.name || '';
-            studentPasswordVal = parsed.password || '';
-            sessionStorage.removeItem('metacog_auth');
-          }
-        } catch (_) {
-          // ignore
-        }
-
+        await prepareStudentSession();
+        if (cancelled) return;
         const conversationResponse = await fetch('/api/conversations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            assignmentId: data.assignment.id,
-            studentName: studentNameVal,
-            studentPassword: studentPasswordVal,
-          }),
+          body: JSON.stringify({ assignmentId: data.assignment.id }),
         });
         const conversationData = await conversationResponse.json();
+        if (cancelled) return;
 
         if (conversationData.alreadyExists) {
           setBlocked(true);
@@ -132,16 +121,17 @@ export default function ChatPage() {
         }
 
         if (!conversationData.success) {
+          setNeedsLogin(conversationResponse.status === 401);
           setBlocked(true);
           setBlockedMessage(
-            conversationData.error || '입장할 수 없습니다. 이름과 비밀번호를 확인해 주세요.'
+            conversationData.error || '입장할 수 없습니다. 닉네임과 비밀번호를 확인해 주세요.'
           );
           setLoading(false);
           return;
         }
 
         const displayName =
-          conversationData.conversation?.studentName || studentNameVal || '학생';
+          conversationData.conversation?.studentName || '학생';
         setStudentName(displayName);
         setConversationId(conversationData.conversationId);
 
@@ -167,6 +157,7 @@ export default function ChatPage() {
           remaining: Math.max(0, maxTurns - restoredStudentTurns),
         });
       } catch (error) {
+        if (cancelled) return;
         console.error('Init error:', error);
       }
 
@@ -174,6 +165,7 @@ export default function ChatPage() {
     }
 
     void init();
+    return () => { cancelled = true; };
   }, [code]);
 
   const sendMessage = async () => {
@@ -200,7 +192,13 @@ export default function ChatPage() {
       });
       const data = await response.json();
 
-      if (data.success) {
+      if (response.status === 401 || response.status === 403) {
+        setNeedsLogin(response.status === 401);
+        setBlocked(true);
+        setBlockedMessage(data.error || '이 대화에 접근할 수 없어요.');
+        setMessages([]);
+        setConversationId(null);
+      } else if (data.success) {
         const updatedMessages = [...nextMessages, { role: 'bot', content: data.reply }];
         setMessages(updatedMessages);
 
@@ -277,7 +275,7 @@ export default function ChatPage() {
           <div className="bot-avatar bot-avatar-large">🔒</div>
           <h2 style={{ marginTop: '1rem' }}>입장할 수 없어요.</h2>
           <p className="subtitle">{blockedMessage}</p>
-          <Link href="/" className="btn btn-primary">돌아가기</Link>
+          <Link href="/dashboard" className="btn btn-primary">{needsLogin ? '다시 로그인하기' : '대시보드로 돌아가기'}</Link>
         </div>
       </div>
     );

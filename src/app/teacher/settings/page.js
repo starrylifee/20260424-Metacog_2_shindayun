@@ -23,6 +23,7 @@ const CONFLICT_TEXT = {
   class: '우리 반에 같은 이름+비밀번호가 또 있어요',
   code: '번호가 다른 학생과 겹쳐요 (기록이 섞입니다)',
   empty: '비밀번호가 비어 있어요',
+  rename: '같은 닉네임이 있어 사용할 비밀번호를 한 번 입력해 주세요',
 };
 
 export default function TeacherSettings() {
@@ -43,6 +44,7 @@ export default function TeacherSettings() {
     defaultMinStudentMessageBytes: mathDefaults.minStudentMessageBytes,
     defaultMaxStudentMessageBytes: mathDefaults.maxStudentMessageBytes,
     students: [],
+    rosterRevision: 0,
   });
 
   const [newStudent, setNewStudent] = useState({ name: '', password: '', code: '' });
@@ -87,6 +89,7 @@ export default function TeacherSettings() {
           defaultMinStudentMessageBytes: existing.defaultMinStudentMessageBytes ?? mathDefaults.minStudentMessageBytes,
           defaultMaxStudentMessageBytes: existing.defaultMaxStudentMessageBytes ?? mathDefaults.maxStudentMessageBytes,
           students: Array.isArray(existing.students) ? existing.students : [],
+          rosterRevision: existing.rosterRevision || 0,
         });
       }
     });
@@ -131,6 +134,7 @@ export default function TeacherSettings() {
 
     try {
       const result = await saveTeacherSettings(user.uid, {
+        rosterRevision: settings.rosterRevision,
         className: settings.className,
         growndClassId: settings.growndClassId,
         growndApiKey: settings.growndApiKey,
@@ -142,18 +146,18 @@ export default function TeacherSettings() {
         email: user.email,
         displayName: user.displayName,
       });
-      if (result?.classCode) {
-        setSettings((prev) => ({ ...prev, classCode: result.classCode }));
-      }
+      setSettings((prev) => ({
+        ...prev, classCode: result.classCode, rosterRevision: result.rosterRevision, students: result.students,
+      }));
       setSaved(true);
       setTimeout(() => setSaved(false), 3000);
     } catch (err) {
       console.error('Save error:', err);
-      if (err?.data?.conflicts) {
+      if (err?.data?.conflicts?.length) {
         setConflicts(err.data.conflicts);
         alert(`겹치는 학생 계정이 있어 저장하지 못했어요.\n${err.message}`);
       } else {
-        alert('저장에 실패했습니다.');
+        alert(err.message || '저장에 실패했습니다.');
       }
     }
     setSaving(false);
@@ -175,7 +179,7 @@ export default function TeacherSettings() {
   const addStudent = async () => {
     const name = newStudent.name.trim();
     if (!name) {
-      alert('이름을 입력해주세요.');
+      alert('학생이 로그인할 닉네임을 입력해 주세요.');
       return;
     }
 
@@ -368,12 +372,12 @@ export default function TeacherSettings() {
           {/* 학생 목록 */}
           <div className="card-glass" style={{ marginBottom: '1.5rem' }}>
             <h3 style={{ marginBottom: '1rem', fontSize: '1rem', color: 'var(--purple-light)' }}>
-              🎒 학생 목록 (이름 / 비밀번호 / Grownd 번호)
+              🎒 학생 목록 (닉네임 / 비밀번호 / Grownd 번호)
             </h3>
             <p className="form-hint" style={{ marginBottom: '1rem' }}>
-              학생이 입장할 때 이름과 비밀번호로 로그인합니다. Grownd 번호는 포인트 전송에 사용됩니다.
-              다른 학급 학생과 이름+비밀번호가 겹치면 서로의 기록이 열릴 수 있어서, 겹치는 조합은 저장되지 않습니다.
-              비밀번호를 비워두고 추가하면 겹치지 않는 번호로 자동 발급됩니다.
+              학생은 여기에 등록한 닉네임과 비밀번호로 로그인합니다. Grownd 번호는 포인트 전송에 사용됩니다.
+              학생을 추가할 때 비밀번호를 비우면 자동으로 발급합니다. 새 비밀번호는 저장하기 전에 학생에게 알려 주세요.
+              기존 학생은 비밀번호 칸을 비우면 그대로 유지되고, 새 값을 입력한 뒤 저장하면 재설정됩니다.
             </p>
 
             {conflicts.length > 0 && (
@@ -410,7 +414,7 @@ export default function TeacherSettings() {
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid var(--border-color)' }}>
-                      <th style={{ padding: '0.5rem', textAlign: 'left', color: 'var(--text-secondary)', fontWeight: 500 }}>이름</th>
+                      <th style={{ padding: '0.5rem', textAlign: 'left', color: 'var(--text-secondary)', fontWeight: 500 }}>닉네임</th>
                       <th style={{ padding: '0.5rem', textAlign: 'left', color: 'var(--text-secondary)', fontWeight: 500 }}>비밀번호</th>
                       <th style={{ padding: '0.5rem', textAlign: 'center', color: 'var(--text-secondary)', fontWeight: 500, width: '80px' }}>번호</th>
                       <th style={{ width: '48px' }} />
@@ -445,7 +449,10 @@ export default function TeacherSettings() {
                                 fontSize: '0.88rem',
                                 ...(conflict && badField === 'password' ? badStyle : {}),
                               }}
-                              value={student.password}
+                              value={student.password || ''}
+                              autoComplete="off"
+                              aria-label={student.name + '의 새 비밀번호'}
+                              placeholder={student.accountId ? '변경 시 입력' : '새 비밀번호'}
                               onChange={(e) => updateStudent(index, 'password', e.target.value)}
                             />
                           </td>
@@ -514,11 +521,11 @@ export default function TeacherSettings() {
             {/* 학생 추가 행 */}
             <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-end', flexWrap: 'wrap' }}>
               <div className="form-group" style={{ marginBottom: 0, flex: 2, minWidth: '100px' }}>
-                <label className="form-label" style={{ fontSize: '0.8rem' }}>이름</label>
+                <label className="form-label" style={{ fontSize: '0.8rem' }}>닉네임</label>
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="홍길동"
+                  placeholder="예: 초록별"
                   value={newStudent.name}
                   onChange={(e) => setNewStudent((prev) => ({ ...prev, name: e.target.value }))}
                   onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addStudent())}

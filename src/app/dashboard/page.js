@@ -13,12 +13,11 @@ import {
   studentAnswerText,
 } from '@/lib/studentPortfolio';
 
-const SESSION_KEY = 'metacog_student';
+import { loginStudent, logoutStudent, prepareStudentSession } from '@/lib/studentClientSession';
 
 export default function DashboardPage() {
   const router = useRouter();
 
-  const [student, setStudent] = useState(null); // { name, password }
   const [data, setData] = useState(null); // 서버 응답
   const [loading, setLoading] = useState(false);
   const [booting, setBooting] = useState(true); // 세션 복원 중
@@ -80,52 +79,24 @@ export default function DashboardPage() {
       });
   }, [conversations]);
 
-  // 데이터 적재 (로그인 / 세션 복원 공통)
-  const loadDashboard = async (name, password, { silent = false } = {}) => {
-    if (!silent) setLoading(true);
-    setError('');
-    try {
-      const res = await fetch(
-        `/api/student/dashboard?name=${encodeURIComponent(name)}&password=${encodeURIComponent(password)}`
-      );
-      const json = await res.json();
-      if (!json.success) {
-        setError(json.error || '학생 정보를 찾을 수 없습니다.');
-        return false;
-      }
-      setData(json);
-      setStudent({ name, password });
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ name, password }));
-      // 첫 화면: 할 일이 있으면 할 일, 없으면 내 작업
-      const hasTodo = (json.assignments || []).some((a) => !a.hasParticipated);
-      setActiveTab(hasTodo ? 'todo' : 'mine');
-      return true;
-    } catch {
-      setError('서버 연결에 실패했어요. 다시 시도해주세요.');
-      return false;
-    } finally {
-      if (!silent) setLoading(false);
+  const loadDashboard = async (silent = false) => {
+    await prepareStudentSession();
+    const res = await fetch('/api/student/dashboard', { cache: 'no-store' });
+    const json = await res.json();
+    if (res.status === 401) {
+      setData(null);
+      if (!silent) setError('로그인이 만료되었어요. 다시 로그인해주세요.');
+      return;
     }
+    if (!res.ok || !json.success) throw new Error(json.error || '대시보드를 불러오지 못했어요.');
+    setData(json);
+    setActiveTab((json.assignments || []).some((a) => !a.hasParticipated) ? 'todo' : 'mine');
   };
 
-  // 세션 복원
   useEffect(() => {
-    try {
-      const raw = sessionStorage.getItem(SESSION_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.name && parsed?.password) {
-          loadDashboard(parsed.name, parsed.password, { silent: true }).finally(() =>
-            setBooting(false)
-          );
-          return;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    setBooting(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    loadDashboard(true)
+      .catch(() => setError('서버 연결에 실패했어요. 다시 시도해주세요.'))
+      .finally(() => setBooting(false));
   }, []);
 
   // 펼친 대화가 활성 과제면 명예의 전당 지연 로드
@@ -155,28 +126,46 @@ export default function DashboardPage() {
   const handleLogin = async (e) => {
     e.preventDefault();
     if (!loginForm.name.trim() || !loginForm.password.trim()) {
-      setError('이름과 비밀번호를 입력해주세요.');
+      setError('닉네임과 비밀번호를 입력해주세요.');
       return;
     }
-    await loadDashboard(loginForm.name.trim(), loginForm.password.trim());
+    setLoading(true);
+    setError('');
+    try {
+      await loginStudent(loginForm.name, loginForm.password);
+      setLoginForm({ name: '', password: '' });
+      await loadDashboard();
+    } catch (err) {
+      setError(err.message || '로그인하지 못했어요. 다시 시도해주세요.');
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleLogout = () => {
-    sessionStorage.removeItem(SESSION_KEY);
-    setStudent(null);
+  const clearAccountView = () => {
     setData(null);
     setExpandedConvId(null);
+    setGalleryCache({});
+    setBusyId(null);
+    setJoinCode('');
     setLoginForm({ name: '', password: '' });
   };
 
-  // 채팅으로 핸드오프
+  const handleLogout = async () => {
+    setLoading(true);
+    try {
+      await logoutStudent();
+      clearAccountView();
+      setError('');
+    } catch (err) {
+      setError(err.message || '로그아웃하지 못했어요. 다시 시도해주세요.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const goToChat = (entryCode) => {
-    if (!student) return;
-    sessionStorage.setItem(
-      'metacog_auth',
-      JSON.stringify({ name: student.name, password: student.password })
-    );
-    router.push(`/chat/${entryCode.toUpperCase()}`);
+    if (data) router.push('/chat/' + encodeURIComponent(entryCode.toUpperCase()));
   };
 
   const handleJoin = (e) => {
@@ -188,20 +177,21 @@ export default function DashboardPage() {
 
   // 과제 도전/다시도전 (참여 전이면 바로 시작, 참여 후면 현재 시도 초기화)
   const startChallenge = async (assignmentId, entryCode) => {
-    if (!student || busyId) return;
+    if (!data || busyId) return;
     // 활성 과제이고 entryCode가 있으면 retry 엔드포인트(최고기록 보존)를 거친다
     setBusyId(assignmentId);
     try {
       const res = await fetch('/api/class/retry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          assignmentId,
-          studentName: student.name,
-          studentPassword: student.password,
-        }),
+        body: JSON.stringify({ assignmentId }),
       });
       const json = await res.json();
+      if (res.status === 401) {
+        clearAccountView();
+        setError('로그인이 만료되었어요. 다시 로그인해주세요.');
+        return;
+      }
       if (!json.success) {
         alert(json.error || '지금은 참여할 수 없는 과제예요.');
         setBusyId(null);
@@ -227,7 +217,7 @@ export default function DashboardPage() {
   }
 
   // ---------- 미로그인: 로그인 카드 ----------
-  if (!student || !data) {
+  if (!data) {
     return (
       <div className="page-container">
         <nav className="navbar">
@@ -244,17 +234,17 @@ export default function DashboardPage() {
               <span className="heading-gradient">내 학습 대시보드</span>
             </h1>
             <p className="subtitle" style={{ textAlign: 'center' }}>
-              이름과 비밀번호로 로그인하면 우리 반 과제와 내 학습 기록을 한곳에서 볼 수 있어요.
+              닉네임과 비밀번호로 로그인하면 우리 반 과제와 내 학습 기록을 한곳에서 볼 수 있어요.
             </p>
 
             <div className="card-glass">
               <form onSubmit={handleLogin}>
                 <div className="form-group">
-                  <label className="form-label">🙋 이름</label>
+                  <label className="form-label">🙋 닉네임</label>
                   <input
                     type="text"
                     className="form-input form-input-large"
-                    placeholder="홍길동"
+                    placeholder="선생님이 등록한 닉네임"
                     value={loginForm.name}
                     onChange={(e) => setLoginForm((p) => ({ ...p, name: e.target.value }))}
                     autoComplete="off"
@@ -304,12 +294,13 @@ export default function DashboardPage() {
         <span style={{ color: 'var(--text-muted)', fontSize: '0.9rem', flex: 1, textAlign: 'center' }}>
           {data.className || '우리 학급'} · {data.studentName}
         </span>
-        <button className="btn btn-ghost btn-sm" onClick={handleLogout}>
+        <button className="btn btn-ghost btn-sm" onClick={handleLogout} disabled={loading}>
           로그아웃
         </button>
       </nav>
 
       <div style={{ maxWidth: '720px', margin: '0 auto', padding: '1rem 1rem 3rem', width: '100%' }}>
+        {error && <p role="alert">{error}</p>}
         {/* 활동 코드로 새 작업 참여 */}
         <div className="card-glass" style={{ marginTop: '0.5rem' }}>
           <form onSubmit={handleJoin} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>

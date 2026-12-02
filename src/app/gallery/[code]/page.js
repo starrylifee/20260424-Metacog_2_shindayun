@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 
 import BotAvatar from '@/components/BotAvatar';
 import { stripMarkdown } from '@/lib/textUtils';
+import { loginStudent, logoutStudent, prepareStudentSession } from '@/lib/studentClientSession';
 
 export default function GalleryPage() {
   const params = useParams();
@@ -41,36 +42,39 @@ export default function GalleryPage() {
 
   useEffect(() => {
     if (!code) return;
-
-    fetch(`/api/assignments/gallery?code=${code}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.success) {
-          setGallery(data.gallery || []);
-          setAssignmentTitle(data.assignmentTitle || '');
-          setAssignmentId(data.assignmentId || '');
-          setGalleryCommentsEnabled(Boolean(data.galleryCommentsEnabled));
-          setShowExampleAnswers(Boolean(data.showExampleAnswers));
-          setAiExampleAnswer(data.aiExampleAnswer || null);
-
-          if (data.galleryCommentsEnabled && data.assignmentId) {
-            // Check for existing gallery session
-            fetch(`/api/gallery/auth?assignmentId=${data.assignmentId}`)
-              .then((r) => r.json())
-              .then((auth) => {
-                if (auth.success && auth.loggedIn) {
-                  setLoggedInStudent({
-                    studentCode: auth.studentCode,
-                    anonymizedName: auth.anonymizedName,
-                  });
-                }
-              })
-              .catch(() => {});
-          }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoggedInStudent(null);
+    setExpandedConvId(null);
+    setLoadedComments({});
+    setCommentDrafts({});
+    setLoginForm({ name: '', password: '' });
+    setLoginError('');
+    setShowLoginForm(false);
+    setLoading(true);
+    async function loadGallery() {
+      const res = await fetch('/api/assignments/gallery?code=' + encodeURIComponent(code), { signal });
+      const data = await res.json();
+      if (signal.aborted || !data.success) return;
+      setGallery(data.gallery || []);
+      setAssignmentTitle(data.assignmentTitle || '');
+      setAssignmentId(data.assignmentId || '');
+      setGalleryCommentsEnabled(Boolean(data.galleryCommentsEnabled));
+      setShowExampleAnswers(Boolean(data.showExampleAnswers));
+      setAiExampleAnswer(data.aiExampleAnswer || null);
+      if (data.galleryCommentsEnabled && data.assignmentId) {
+        await prepareStudentSession();
+        const authRes = await fetch('/api/gallery/auth?assignmentId=' + encodeURIComponent(data.assignmentId), { cache: 'no-store', signal });
+        const auth = await authRes.json();
+        if (!signal.aborted && auth.success && auth.loggedIn) {
+          setLoggedInStudent({ studentCode: auth.studentCode, anonymizedName: auth.anonymizedName });
         }
-      })
-      .catch(console.error)
-      .finally(() => setLoading(false));
+      }
+    }
+    loadGallery()
+      .catch(() => { if (!signal.aborted) setLoginError('갤러리를 불러오지 못했어요.'); })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [code]);
 
   // Load comments when a card expands
@@ -111,26 +115,34 @@ export default function GalleryPage() {
     setLoginLoading(true);
 
     try {
-      const res = await fetch('/api/gallery/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code,
-          studentName: loginForm.name.trim(),
-          studentPassword: loginForm.password,
-        }),
-      });
+      await loginStudent(loginForm.name, loginForm.password);
+      setLoginForm({ name: '', password: '' });
+      const res = await fetch('/api/gallery/auth?assignmentId=' + encodeURIComponent(assignmentId), { cache: 'no-store' });
       const data = await res.json();
-
-      if (data.success) {
-        setLoggedInStudent({ studentCode: data.studentCode, anonymizedName: data.anonymizedName });
-        setLoginForm({ name: '', password: '' });
-        setShowLoginForm(false);
-      } else {
-        setLoginError(data.error || '로그인에 실패했습니다.');
+      if (!res.ok || !data.loggedIn) {
+        setLoggedInStudent(null);
+        setLoginError(data.error || '이 과제의 학급에 등록된 닉네임으로 로그인해주세요.');
+        return;
       }
-    } catch {
-      setLoginError('서버 오류가 발생했습니다.');
+      setLoggedInStudent({ studentCode: data.studentCode, anonymizedName: data.anonymizedName });
+      setShowLoginForm(false);
+    } catch (err) {
+      setLoginError(err.message || '서버 연결에 실패했어요.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setLoginLoading(true);
+    try {
+      await logoutStudent();
+      setLoggedInStudent(null);
+      setLoginForm({ name: '', password: '' });
+      setCommentDrafts({});
+      setLoginError('');
+    } catch (err) {
+      alert(err.message || '로그아웃하지 못했어요. 다시 시도해주세요.');
     } finally {
       setLoginLoading(false);
     }
@@ -150,7 +162,11 @@ export default function GalleryPage() {
       });
       const data = await res.json();
 
-      if (data.success) {
+      if (res.status === 401 || res.status === 403) {
+        setLoggedInStudent(null);
+        setShowLoginForm(true);
+        setLoginError(data.error || '이 학급의 닉네임으로 다시 로그인해주세요.');
+      } else if (data.success) {
         setLoadedComments((prev) => ({
           ...prev,
           [conversationId]: [...(prev[conversationId] || []), data.comment],
@@ -215,6 +231,7 @@ export default function GalleryPage() {
                   <strong style={{ color: 'var(--text-primary)' }}>{loggedInStudent.anonymizedName}</strong>
                   으로 로그인됨 · 카드 아래 응원 버튼으로 댓글을 남길 수 있어요
                 </span>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={loginLoading} onClick={handleLogout}>로그아웃</button>
               </div>
             ) : showLoginForm ? (
               <form onSubmit={handleLogin}>
@@ -226,7 +243,8 @@ export default function GalleryPage() {
                     ref={loginNameRef}
                     type="text"
                     className="form-input"
-                    placeholder="이름"
+                    placeholder="닉네임"
+                    aria-label="닉네임"
                     value={loginForm.name}
                     onChange={(e) => setLoginForm((p) => ({ ...p, name: e.target.value }))}
                     style={{ width: '110px', padding: '0.35rem 0.6rem', fontSize: '0.85rem' }}
@@ -236,6 +254,7 @@ export default function GalleryPage() {
                     type="password"
                     className="form-input"
                     placeholder="비밀번호"
+                    aria-label="비밀번호"
                     value={loginForm.password}
                     onChange={(e) => setLoginForm((p) => ({ ...p, password: e.target.value }))}
                     style={{ width: '110px', padding: '0.35rem 0.6rem', fontSize: '0.85rem' }}
@@ -252,7 +271,7 @@ export default function GalleryPage() {
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => { setShowLoginForm(false); setLoginError(''); }}
+                    onClick={() => { setShowLoginForm(false); setLoginError(''); setLoginForm({ name: '', password: '' }); }}
                     style={{ fontSize: '0.85rem' }}
                   >
                     취소

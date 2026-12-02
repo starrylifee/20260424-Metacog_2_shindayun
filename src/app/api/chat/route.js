@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import OpenAI from 'openai';
 
 import { generateAIExampleAnswer } from '@/lib/aiExampleAnswer';
-import { CHAT_SESSION_COOKIE, hashChatSessionToken } from '@/lib/chatSession';
+import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
+import { ownsConversation } from '@/lib/studentSessionPolicy.mjs';
 import { getUtf8ByteLength, normalizeAssignmentConstraints } from '@/lib/chatConstraints';
 import {
   formatScoreOptions,
@@ -472,11 +473,12 @@ async function sendGrowndPoints(assignment, conversation, pointsToSend) {
 
 export async function POST(request) {
   try {
+    const session = await readStudentSession(request);
+    if (!session) return loginRequired();
     const { conversationId, assignmentId, content } = await request.json();
     const userMessage = typeof content === 'string' ? content.trim() : '';
-    const sessionToken = request.cookies.get(CHAT_SESSION_COOKIE)?.value;
 
-    if (!conversationId || !assignmentId || !userMessage || !sessionToken) {
+    if (!conversationId || !assignmentId || !userMessage) {
       return NextResponse.json(
         { success: false, error: '세션이 유효하지 않습니다. 처음부터 다시 시작해 주세요.' },
         { status: 400 }
@@ -501,13 +503,8 @@ export async function POST(request) {
     const assignment = assignmentSnap.data();
     const conversation = conversationSnap.data();
 
-    // AI 모범 답안: 캐시에 있으면 사용, 없으면 백그라운드에서 생성·캐싱
-    let aiExampleAnswer = assignment.aiExampleAnswer || null;
-    if (!aiExampleAnswer) {
-      (async () => {
-        const generated = await generateAIExampleAnswer(assignment);
-        if (generated) await assignmentRef.update({ aiExampleAnswer: generated });
-      })().catch(console.error);
+    if (!assignment.isActive || assignment.teacherId !== session.teacherId || !ownsConversation(session, conversation)) {
+      return studentJson({ success: false, error: '이 대화에 참여할 수 없습니다.' }, 403);
     }
 
     if (conversation.assignmentId !== assignmentId || conversation.status === 'completed') {
@@ -517,14 +514,13 @@ export async function POST(request) {
       );
     }
 
-    if (
-      !conversation.sessionTokenHash ||
-      conversation.sessionTokenHash !== hashChatSessionToken(sessionToken)
-    ) {
-      return NextResponse.json(
-        { success: false, error: '세션이 만료되었습니다. 처음부터 다시 시작해 주세요.' },
-        { status: 401 }
-      );
+    // AI 모범 답안: 캐시에 있으면 사용, 없으면 백그라운드에서 생성·캐싱
+    let aiExampleAnswer = assignment.aiExampleAnswer || null;
+    if (!aiExampleAnswer) {
+      (async () => {
+        const generated = await generateAIExampleAnswer(assignment);
+        if (generated) await assignmentRef.update({ aiExampleAnswer: generated });
+      })().catch(console.error);
     }
 
     const existingMessages = Array.isArray(conversation.messages) ? conversation.messages : [];
@@ -776,15 +772,6 @@ export async function POST(request) {
       currentTurn: studentTurnCount,
     });
 
-    if (finished) {
-      response.cookies.set(CHAT_SESSION_COOKIE, '', {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production',
-        path: '/',
-        maxAge: 0,
-      });
-    }
 
     return response;
   } catch (error) {
