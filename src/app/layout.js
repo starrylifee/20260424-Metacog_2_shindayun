@@ -1,3 +1,4 @@
+import TeacherFooterScript from 'next/script';
 import './globals.css';
 import StudentSessionLifecycle from '@/components/StudentSessionLifecycle';
 import SiteFooter from '@/components/SiteFooter';
@@ -38,6 +39,7 @@ export default function RootLayout({ children }) {
         <StudentSessionLifecycle />
         {children}
         <SiteFooter />
+        <TeacherFooterScript src="/teacher-footer.js" strategy="afterInteractive" />
       </body>
     </html>
   );
