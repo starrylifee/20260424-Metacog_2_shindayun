@@ -1,107 +1,81 @@
-import { NextResponse } from 'next/server';
-
 import { FieldValue, adminDb } from '@/lib/serverDb';
 import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
 import { anonymizeName, commentTarget } from '@/lib/studentGallery';
-import { createHash } from 'node:crypto';
+import { commentId, publicComments } from '@/lib/galleryReplies.mjs';
 
 const MAX_COMMENT_LENGTH = 50;
+const duplicate = () => studentJson({
+  success: false, alreadyCommented: true, error: '이미 이 답변에 응원을 남겼어요.',
+}, 409);
+const outdated = () => studentJson({
+  success: false, stale: true, error: '답변이 바뀌었거나 공개가 끝났어요. 새로고침해 주세요.',
+}, 409);
 
-// GET: fetch comments for a conversation (public)
+async function readReplies(tx, target, session) {
+  const collection = adminDb.collection('gallery_comments');
+  // Only an existing, unversioned answer needs to inspect pre-update comments.
+  const query = target.submission.legacySince
+    ? collection.where('conversationId', '==', target.conversationId)
+    : collection.where('submissionId', '==', target.submission.id);
+  return publicComments((await tx.get(query)).docs, target, session);
+}
+
+// Anyone can read a visible answer. Only the session's own participation flag
+// is returned, never commenters' account IDs or roster numbers.
 export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const conversationId = searchParams.get('conversationId');
-
-  if (!conversationId) {
-    return NextResponse.json(
-      { success: false, error: '대화 ID가 필요합니다.' },
-      { status: 400 }
-    );
-  }
-
+  const params = new URL(request.url).searchParams;
+  const conversationId = params.get('conversationId');
+  const submissionId = params.get('submissionId');
+  if (!conversationId) return studentJson({ success: false, error: '대화 ID가 필요합니다.' }, 400);
   try {
-    if (!await commentTarget(conversationId)) return studentJson({ success: false, error: '공개된 갤러리 답변이 아닙니다.' }, 403);
-    const commentsSnap = await adminDb
-      .collection('gallery_comments')
-      .where('conversationId', '==', conversationId)
-      .limit(100)
-      .get();
-
-    const comments = commentsSnap.docs
-      .map((doc) => {
-        const data = doc.data();
-        return {
-          id: doc.id,
-          commenterName: data.commenterName,
-          comment: data.comment,
-          createdAt: data.createdAt ? data.createdAt.toMillis() : 0,
-        };
-      })
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .map(({ id, commenterName, comment }) => ({ id, commenterName, comment }));
-
-    return NextResponse.json({ success: true, comments });
+    const session = await readStudentSession(request);
+    const result = await adminDb.runTransaction(async tx => {
+      const target = await commentTarget(tx, conversationId, submissionId);
+      return target ? readReplies(tx, target, session) : null;
+    }, { readOnly: true });
+    return result ? studentJson({ success: true, ...result }) : outdated();
   } catch (error) {
-    console.error('Gallery comments GET error:', error);
-    return NextResponse.json({ success: false, error: '서버 오류' }, { status: 500 });
+    console.error('Gallery comments GET error:', error?.code || 'internal');
+    return studentJson({ success: false, error: '응원을 불러오지 못했어요.' }, 500);
   }
 }
 
-// POST: create a comment (requires gallery session)
 export async function POST(request) {
   try {
     const session = await readStudentSession(request);
     if (!session) return loginRequired();
-
-    const { conversationId, comment } = await request.json();
-
-    if (typeof conversationId !== 'string' || !conversationId || typeof comment !== 'string' || !comment.trim()) {
-      return NextResponse.json(
-        { success: false, error: '댓글 내용을 입력해주세요.' },
-        { status: 400 }
-      );
-    }
-
-    const trimmed = comment.trim();
+    const { conversationId, submissionId, comment } = await request.json();
+    const trimmed = typeof comment === 'string' ? comment.trim() : '';
+    if (!conversationId || !trimmed) return studentJson({ success: false, error: '응원을 입력해 주세요.' }, 400);
     if (trimmed.length > MAX_COMMENT_LENGTH) {
-      return NextResponse.json(
-        { success: false, error: `댓글은 ${MAX_COMMENT_LENGTH}자 이내로 입력해주세요.` },
-        { status: 400 }
-      );
+      return studentJson({ success: false, error: '응원은 50자 이내로 입력해 주세요.' }, 400);
     }
 
-    const assignmentId = await commentTarget(conversationId, session.teacherId);
-    if (!assignmentId) return studentJson({ success: false, error: '우리 반 갤러리에 공개된 답변에만 댓글을 달 수 있습니다.' }, 403);
-
-    const comments = adminDb.collection('gallery_comments');
-    const key = createHash('sha256').update(JSON.stringify([conversationId, session.accountId])).digest('hex');
-    const docRef = comments.doc(key);
-    const commenterName = anonymizeName(session.student.name);
-    const created = await adminDb.runTransaction(async (tx) => {
-      const previous = await tx.get(comments.where('conversationId', '==', conversationId));
-      if (previous.docs.some((doc) => {
-        const data = doc.data();
-        if (data.commenterAccountId) return data.commenterAccountId === session.accountId;
-        return session.accountId.startsWith('legacy-') && data.commenterCode === session.student.code;
-      })) return false;
-      tx.create(docRef, {
-        assignmentId, conversationId, commenterAccountId: session.accountId,
-        commenterCode: session.student.code, commenterName, comment: trimmed, createdAt: FieldValue.serverTimestamp(),
+    const result = await adminDb.runTransaction(async tx => {
+      const target = await commentTarget(tx, conversationId, submissionId);
+      if (!target) return 'stale';
+      if (target.teacherId !== session.teacherId) return 'forbidden';
+      const ref = adminDb.collection('gallery_comments').doc(commentId(target, session));
+      // Older comments had different document IDs. For new answers create()
+      // itself enforces one reply per account, including simultaneous requests.
+      if (target.submission.legacySince && (await readReplies(tx, target, session)).alreadyCommented) {
+        return 'duplicate';
+      }
+      const commenterName = anonymizeName(session.student.name);
+      tx.create(ref, {
+        assignmentId: target.assignmentId, conversationId, submissionId,
+        commenterAccountId: session.accountId, commenterName,
+        comment: trimmed, createdAt: FieldValue.serverTimestamp(),
       });
-      return true;
+      return { id: ref.id, commenterName, comment: trimmed };
     });
-    if (!created) return studentJson({ success: false, error: '이미 이 답변에 응원을 남겼어요.' }, 409);
-
-    return NextResponse.json({
-      success: true,
-      comment: {
-        id: docRef.id,
-        commenterName,
-        comment: trimmed,
-      },
-    });
+    if (result === 'stale') return outdated();
+    if (result === 'forbidden') return studentJson({ success: false, error: '우리 반 답변에만 응원할 수 있어요.' }, 403);
+    if (result === 'duplicate') return duplicate();
+    return studentJson({ success: true, comment: result, alreadyCommented: true });
   } catch (error) {
-    console.error('Gallery comments POST error:', error);
-    return NextResponse.json({ success: false, error: '서버 오류' }, { status: 500 });
+    if (error?.code === 6 || error?.code === 'already-exists') return duplicate();
+    console.error('Gallery comments POST error:', error?.code || 'internal');
+    return studentJson({ success: false, error: '응원을 보내지 못했어요.' }, 500);
   }
 }

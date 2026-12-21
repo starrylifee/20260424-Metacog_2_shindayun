@@ -22,7 +22,7 @@ export default function GalleryPage() {
   const [loading, setLoading] = useState(true);
 
   // Student login state for comments
-  const [loggedInStudent, setLoggedInStudent] = useState(null); // { studentCode, anonymizedName }
+  const [loggedInStudent, setLoggedInStudent] = useState(null);
   const [loginForm, setLoginForm] = useState({ name: '', password: '' });
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
@@ -34,7 +34,7 @@ export default function GalleryPage() {
   // Per-card comments state
   const [expandedConvId, setExpandedConvId] = useState(null);
   const [loadedComments, setLoadedComments] = useState({});
-  const [commentsLoading, setCommentsLoading] = useState(new Set());
+  const [commentReload, setCommentReload] = useState(0);
   const [commentDrafts, setCommentDrafts] = useState({});
   const [submitting, setSubmitting] = useState(false);
 
@@ -46,6 +46,8 @@ export default function GalleryPage() {
     const { signal } = controller;
     setLoggedInStudent(null);
     setExpandedConvId(null);
+    setExpandedAnswers(new Set());
+    setGallery([]);
     setLoadedComments({});
     setCommentDrafts({});
     setLoginForm({ name: '', password: '' });
@@ -67,7 +69,7 @@ export default function GalleryPage() {
         const authRes = await fetch('/api/gallery/auth?assignmentId=' + encodeURIComponent(data.assignmentId), { cache: 'no-store', signal });
         const auth = await authRes.json();
         if (!signal.aborted && auth.success && auth.loggedIn) {
-          setLoggedInStudent({ studentCode: auth.studentCode, anonymizedName: auth.anonymizedName });
+          setLoggedInStudent({ anonymizedName: auth.anonymizedName });
         }
       }
     }
@@ -77,33 +79,25 @@ export default function GalleryPage() {
     return () => controller.abort();
   }, [code]);
 
-  // Load comments when a card expands
+  // A public answer may change while this tab is open. Send precisely the
+  // version the child read and never reuse a previous student's participation flag.
   useEffect(() => {
-    if (!expandedConvId) return;
-    if (loadedComments[expandedConvId] !== undefined) return;
-
-    setCommentsLoading((prev) => new Set([...prev, expandedConvId]));
-
-    fetch(`/api/gallery/comments?conversationId=${expandedConvId}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.success) {
-          setLoadedComments((prev) => ({ ...prev, [expandedConvId]: data.comments || [] }));
-        } else {
-          setLoadedComments((prev) => ({ ...prev, [expandedConvId]: [] }));
-        }
-      })
-      .catch(() => {
-        setLoadedComments((prev) => ({ ...prev, [expandedConvId]: [] }));
-      })
-      .finally(() => {
-        setCommentsLoading((prev) => {
-          const next = new Set(prev);
-          next.delete(expandedConvId);
-          return next;
-        });
-      });
-  }, [expandedConvId]);
+    const item = gallery.find(row => row.conversationId === expandedConvId);
+    if (!item) return;
+    const { conversationId, submissionId } = item;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const params = new URLSearchParams({ conversationId, submissionId });
+    const update = result => {
+      if (!signal.aborted) setLoadedComments(prev => ({ ...prev, [conversationId]: result }));
+    };
+    update(null);
+    fetch('/api/gallery/comments?' + params, { signal, cache: 'no-store' })
+      .then(res => res.json())
+      .then(data => update(data.success ? data : { error: data.error || '응원을 불러오지 못했어요.', stale: data.stale }))
+      .catch(() => update({ error: '응원을 불러오지 못했어요.' }));
+    return () => controller.abort();
+  }, [gallery, expandedConvId, loggedInStudent, commentReload]);
 
   const handleToggleComments = (convId) => {
     setExpandedConvId((prev) => (prev === convId ? null : convId));
@@ -116,6 +110,8 @@ export default function GalleryPage() {
 
     try {
       await loginStudent(loginForm.name, loginForm.password);
+      setLoadedComments({});
+      setCommentDrafts({});
       setLoginForm({ name: '', password: '' });
       const res = await fetch('/api/gallery/auth?assignmentId=' + encodeURIComponent(assignmentId), { cache: 'no-store' });
       const data = await res.json();
@@ -124,7 +120,7 @@ export default function GalleryPage() {
         setLoginError(data.error || '이 과제의 학급에 등록된 닉네임으로 로그인해주세요.');
         return;
       }
-      setLoggedInStudent({ studentCode: data.studentCode, anonymizedName: data.anonymizedName });
+      setLoggedInStudent({ anonymizedName: data.anonymizedName });
       setShowLoginForm(false);
     } catch (err) {
       setLoginError(err.message || '서버 연결에 실패했어요.');
@@ -138,6 +134,7 @@ export default function GalleryPage() {
     try {
       await logoutStudent();
       setLoggedInStudent(null);
+      setLoadedComments({});
       setLoginForm({ name: '', password: '' });
       setCommentDrafts({});
       setLoginError('');
@@ -148,9 +145,9 @@ export default function GalleryPage() {
     }
   };
 
-  const handleSubmitComment = async (conversationId) => {
+  const handleSubmitComment = async ({ conversationId, submissionId }) => {
     const draft = commentDrafts[conversationId]?.trim();
-    if (!draft || submitting) return;
+    if (!draft || submitting || loginLoading || !loggedInStudent || !submissionId) return;
 
     setSubmitting(true);
 
@@ -158,19 +155,22 @@ export default function GalleryPage() {
       const res = await fetch('/api/gallery/comments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversationId, comment: draft }),
+        body: JSON.stringify({ conversationId, submissionId, comment: draft }),
       });
       const data = await res.json();
 
       if (res.status === 401 || res.status === 403) {
         setLoggedInStudent(null);
+        setCommentDrafts({});
+        setLoadedComments({});
         setShowLoginForm(true);
         setLoginError(data.error || '이 학급의 닉네임으로 다시 로그인해주세요.');
-      } else if (data.success) {
-        setLoadedComments((prev) => ({
-          ...prev,
-          [conversationId]: [...(prev[conversationId] || []), data.comment],
-        }));
+      } else if (data.stale) {
+        setLoadedComments(prev => ({ ...prev, [conversationId]: { stale: true, error: data.error } }));
+        setCommentDrafts(prev => ({ ...prev, [conversationId]: '' }));
+      } else if (data.success || data.alreadyCommented) {
+        // Re-read after a duplicate from a second tab as well as a first success.
+        setCommentReload(value => value + 1);
         setCommentDrafts((prev) => ({ ...prev, [conversationId]: '' }));
       } else {
         alert(data.error || '등록에 실패했습니다.');
@@ -180,11 +180,6 @@ export default function GalleryPage() {
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const alreadyCommented = (convId) => {
-    const comments = loadedComments[convId] || [];
-    return comments.some((c) => c.commenterName === loggedInStudent?.anonymizedName);
   };
 
   return (
@@ -231,7 +226,7 @@ export default function GalleryPage() {
                   <strong style={{ color: 'var(--text-primary)' }}>{loggedInStudent.anonymizedName}</strong>
                   으로 로그인됨 · 카드 아래 응원 버튼으로 댓글을 남길 수 있어요
                 </span>
-                <button type="button" className="btn btn-ghost btn-sm" disabled={loginLoading} onClick={handleLogout}>로그아웃</button>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={loginLoading || submitting} onClick={handleLogout}>로그아웃</button>
               </div>
             ) : showLoginForm ? (
               <form onSubmit={handleLogin}>
@@ -401,10 +396,11 @@ export default function GalleryPage() {
               const convId = item.conversationId;
               const isExpanded = expandedConvId === convId;
               const isAnswerExpanded = expandedAnswers.has(i);
-              const comments = loadedComments[convId];
-              const isLoadingComments = commentsLoading.has(convId);
+              const thread = loadedComments[convId];
+              const comments = thread?.comments;
+              const isLoadingComments = !thread;
               const draft = commentDrafts[convId] || '';
-              const hasCommented = loggedInStudent && alreadyCommented(convId);
+              const hasCommented = loggedInStudent && thread?.alreadyCommented;
 
               const fullAnswer = stripMarkdown(item.lastMessage);
               const PREVIEW_LEN = 180;
@@ -414,7 +410,7 @@ export default function GalleryPage() {
                 : fullAnswer;
 
               return (
-                <div key={i} className="card" style={{ padding: '1.25rem' }}>
+                <div key={item.submissionId} className="card" style={{ padding: '1.25rem' }}>
                   <div style={{
                     display: 'flex',
                     justifyContent: 'space-between',
@@ -492,6 +488,8 @@ export default function GalleryPage() {
                     }}>
                       {/* Toggle button */}
                       <button
+                        disabled={submitting}
+                        aria-expanded={isExpanded}
                         onClick={() => handleToggleComments(convId)}
                         style={{
                           background: 'none',
@@ -526,6 +524,14 @@ export default function GalleryPage() {
                           {isLoadingComments ? (
                             <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', padding: '0.25rem 0' }}>
                               불러오는 중...
+                            </div>
+                          ) : thread.error ? (
+                            <div role="status" style={{ fontSize: '0.9rem', lineHeight: 1.55 }}>
+                              {thread.error}{' '}
+                              <button type="button" className="btn btn-ghost btn-sm"
+                                onClick={() => thread.stale ? window.location.reload() : setCommentReload(n => n + 1)}>
+                                {thread.stale ? '새로고침' : '다시 시도'}
+                              </button>
                             </div>
                           ) : (
                             <>
@@ -563,16 +569,18 @@ export default function GalleryPage() {
                                   <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
                                     <input
                                       type="text"
-                                      placeholder="응원 한마디... (50자 이내)"
+                                      aria-label="응원 한마디"
+                                      disabled={submitting || loginLoading}
+                                      placeholder="응원 한마디 (50자 이내)"
                                       maxLength={50}
                                       value={draft}
                                       onChange={(e) =>
                                         setCommentDrafts((prev) => ({ ...prev, [convId]: e.target.value }))
                                       }
                                       onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
+                                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                                           e.preventDefault();
-                                          handleSubmitComment(convId);
+                                          handleSubmitComment(item);
                                         }
                                       }}
                                       style={{
@@ -587,8 +595,8 @@ export default function GalleryPage() {
                                       }}
                                     />
                                     <button
-                                      onClick={() => handleSubmitComment(convId)}
-                                      disabled={!draft.trim() || submitting}
+                                      onClick={() => handleSubmitComment(item)}
+                                      disabled={!draft.trim() || submitting || loginLoading}
                                       className="btn btn-primary btn-sm"
                                       style={{ fontSize: '0.75rem', padding: '0.3rem 0.65rem', flexShrink: 0 }}
                                     >

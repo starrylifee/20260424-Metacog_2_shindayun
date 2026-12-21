@@ -1,3 +1,4 @@
+import { deleteWithComments } from '@/lib/galleryReplies.mjs';
 import { NextResponse } from 'next/server';
 
 import { generateAIExampleAnswer } from '@/lib/aiExampleAnswer';
@@ -295,20 +296,10 @@ export async function DELETE(request, { params }) {
   try {
     const teacher = await authenticateFirebaseRequest(request);
     const assignmentId = await getAssignmentId(params);
-    const { ref } = await getOwnedAssignment(assignmentId, teacher.uid);
-    const conversationsSnapshot = await adminDb
-      .collection('conversations')
-      .where('assignmentId', '==', assignmentId)
-      .get();
-
-    const batch = adminDb.batch();
-    batch.delete(ref);
-
-    conversationsSnapshot.docs.forEach((conversationDoc) => {
-      batch.delete(conversationDoc.ref);
-    });
-
-    await batch.commit();
+    const { snapshot } = await getOwnedAssignment(assignmentId, teacher.uid);
+    if (!await deleteWithComments(adminDb, snapshot, 'assignmentId')) {
+      return NextResponse.json({ success: false, error: '과제가 바뀌었어요. 새로고침한 뒤 확인해 주세요.' }, { status: 409 });
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

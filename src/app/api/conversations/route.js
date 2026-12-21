@@ -1,3 +1,4 @@
+import { deleteWithComments } from '@/lib/galleryReplies.mjs';
 import { NextResponse } from 'next/server';
 
 import { readStudentSession, loginRequired, studentJson } from '@/lib/studentSession';
@@ -93,7 +94,9 @@ export async function DELETE(request) {
       return NextResponse.json({ success: false, error: '이 대화를 관리할 권한이 없습니다.' }, { status: 403 });
     }
 
-    await convRef.delete();
+    if (!await deleteWithComments(adminDb, convSnap, 'conversationId')) {
+      return NextResponse.json({ success: false, error: '답변이 바뀌었어요. 새로고침한 뒤 확인해 주세요.' }, { status: 409 });
+    }
 
     return NextResponse.json({
       success: true,

@@ -63,6 +63,7 @@ export async function POST(request) {
         nextStepTip: null,
         studentMessageCount: 0,
         completedAt: null,
+        submissionId: null,
         sessionTokenHash: null,
         approvalStatus: null,
         bestScore,

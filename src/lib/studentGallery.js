@@ -1,4 +1,5 @@
 import { adminDb } from './serverDb';
+import { submissionOf } from './galleryReplies.mjs';
 
 export function anonymizeName(name) {
   if (!name || typeof name !== 'string' || name.length < 2) return '학생';
@@ -6,15 +7,15 @@ export function anonymizeName(name) {
   return name[0] + '*'.repeat(name.length - 2) + name[name.length - 1];
 }
 
-export async function galleryEntries(assignmentId, scoreOptions = []) {
+export async function galleryEntries(assignmentId, scoreOptions = [], tx = null) {
   const maxScore = Array.isArray(scoreOptions) && scoreOptions.length > 0 ? Math.max(...scoreOptions) : null;
 
   // assignmentId 단일 조건만 Firestore에 걸고 나머지는 JS 필터 (복합 인덱스 불필요)
-  const allSnap = await adminDb
+  const answers = adminDb
     .collection('conversations')
     .where('assignmentId', '==', assignmentId)
-    .limit(200)
-    .get();
+    .limit(200);
+  const allSnap = await (tx ? tx.get(answers) : answers.get());
 
   const completedDocs = allSnap.docs.filter((doc) => doc.data().status === 'completed');
 
@@ -32,6 +33,7 @@ export async function galleryEntries(assignmentId, scoreOptions = []) {
       const attempts = Array.isArray(data.attempts) ? data.attempts : [];
       return {
         conversationId: doc.id,
+        submissionId: submissionOf(doc).id,
         score: data.score,
         maxScore,
         studentName: anonymizeName(data.studentName),
@@ -53,12 +55,18 @@ export async function galleryEntries(assignmentId, scoreOptions = []) {
     .slice(0, 8);
 }
 
-export async function commentTarget(conversationId, teacherId) {
-  const conversation = await adminDb.collection('conversations').doc(conversationId).get();
-  const id = conversation.data()?.assignmentId;
-  if (!id) return null;
-  const assignment = (await adminDb.collection('assignments').doc(id).get()).data();
-  if (!assignment?.isActive || !assignment.galleryCommentsEnabled || (teacherId && assignment.teacherId !== teacherId)) return null;
-  const entries = await galleryEntries(id, assignment.scoreOptions);
-  return entries.some((entry) => entry.conversationId === conversationId) ? id : null;
+// Verify the answer is still visible inside the same transaction as the write.
+export async function commentTarget(tx, conversationId, submissionId) {
+  if (typeof conversationId !== 'string' || !conversationId || conversationId.includes('/') || !submissionId) return null;
+  const conversation = await tx.get(adminDb.collection('conversations').doc(conversationId));
+  const data = conversation.data();
+  if (!data?.assignmentId || data.status !== 'completed') return null;
+  const submission = submissionOf(conversation);
+  if (submission.id !== submissionId) return null;
+  const assignmentId = data.assignmentId;
+  const assignment = (await tx.get(adminDb.collection('assignments').doc(assignmentId))).data();
+  if (!assignment?.isActive || !assignment.galleryCommentsEnabled) return null;
+  const entries = await galleryEntries(assignmentId, assignment.scoreOptions, tx);
+  if (!entries.some(entry => entry.conversationId === conversationId && entry.submissionId === submissionId)) return null;
+  return { conversationId, submission, assignmentId, teacherId: assignment.teacherId };
 }
